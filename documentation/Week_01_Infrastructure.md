@@ -53,3 +53,41 @@ Week 1 established the main HoneyGuard infrastructure and provided practical exp
 
 ### Secure Remote Administration via Tailscale
 ![Tailscale SSH](screenshots/Week01/05_tailscale_ssh.png)
+
+
+# Week 01 – OpenCanary Deployment
+
+## Deployment Steps
+
+1. **Proxmox Network Configuration**
+   - Created a `vmbr1` NAT network on Proxmox.
+   - Configured the network to provide the OpenCanary VM with internet access while isolating it from the local LAN.
+
+2. **Ubuntu Server VM Setup**
+   - Created an Ubuntu Server 24.04 virtual machine.
+   - Connected the VM to the newly created `vmbr1` network.
+   - Configured the following resources:
+     - **IP Address:** `10.10.10.20`
+     - **RAM:** 2 GB
+     - **CPU:** 2 cores
+
+3. **Remote Access Configuration**
+   - Installed OpenSSH for remote SSH access.
+   - Connected the VM to the Tailscale network to allow secure remote administration.
+   - Installed the QEMU Guest Agent for improved VM management and communication with Proxmox.
+
+4. **OpenCanary Installation**
+   - Installed OpenCanary by following the instructions provided in the [official OpenCanary GitHub repository](https://github.com/thinkst/opencanary).
+   - Edited the configuration file to enable only the HTTP service.
+
+5. **Testing**
+   - Successfully tested the OpenCanary deployment.
+   - Verified that the HTTP honeypot was functioning as expected.
+
+## Screenshots
+
+![Screenshot 1](screenshots/Week01/pic1.png)
+
+![Screenshot 2](screenshots/Week01/pic2.png)
+
+![Screenshot 3](screenshots/Week01/pic3.png)
