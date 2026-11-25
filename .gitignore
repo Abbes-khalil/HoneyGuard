@@ -1,0 +1,22 @@
+# Virtual machines
+VMs/
+*.vmdk
+*.vmx
+*.vmem
+*.vmsn
+*.vmss
+*.nvram
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+.venv/
+
+# Logs
+*.log
