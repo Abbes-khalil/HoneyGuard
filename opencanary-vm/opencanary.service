@@ -1,0 +1,16 @@
+# Only needed if you do not already have a working OpenCanary service.
+# Adjust the venv path to wherever you installed opencanary.
+# If your version rejects --dev, use "opencanaryd --start" with Type=forking instead.
+[Unit]
+Description=OpenCanary honeypot (HTTP)
+After=network.target
+
+[Service]
+User=opencanary
+ExecStart=/opt/opencanary/venv/bin/opencanaryd --dev
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

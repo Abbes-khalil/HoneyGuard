@@ -1,0 +1,16 @@
+[Unit]
+Description=HoneyGuard API (FastAPI)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=honeyguard
+WorkingDirectory=/opt/honeyguard-api
+EnvironmentFile=/etc/honeyguard/api.env
+ExecStart=/opt/honeyguard-api/venv/bin/uvicorn main:app --host ${HG_BIND_HOST} --port 8000
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

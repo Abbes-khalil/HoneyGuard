@@ -1,0 +1,17 @@
+[Unit]
+Description=HoneyGuard log shipper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=honeyguard
+WorkingDirectory=/opt/honeyguard-shipper
+EnvironmentFile=/etc/honeyguard/shipper.env
+ExecStart=/opt/honeyguard-shipper/venv/bin/python /opt/honeyguard-shipper/shipper.py
+StateDirectory=honeyguard
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
