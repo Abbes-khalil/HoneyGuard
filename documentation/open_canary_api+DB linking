@@ -1,0 +1,332 @@
+# HoneyGuard OpenCanary to Core Pipeline: Deployment Documentation
+
+## 1. Overview
+
+This document records how the OpenCanary HTTP honeypot was deployed and connected to the HoneyGuard Core (PostgreSQL and FastAPI): every configuration file, the problems met on the way and how they were solved. Fill in the blanks in section 2 first. Secrets live only in the env files named here and never go into Git.
+
+Data flow:
+
+```
+Kali (tests) --HTTP--> OpenCanary VM (port 80) --> opencanary.log (JSON lines)
+                                                        |
+                                         honeyguard-shipper (reads, normalizes)
+                                                        |  HTTP POST + X-API-Key, over Tailscale
+                                                        v
+                       Core VM: FastAPI (port 8000) --> PostgreSQL (localhost only) --> Grafana (later)
+```
+
+Key design choices:
+
+- The VMs talk to each other over Tailscale (there is no separate host-only network). The API listens only on the Core's Tailscale IP.
+- One shared API key authenticates every shipper. Database passwords are separate and never leave the Core.
+- The shipper gives each event a deterministic id, so replaying a log is safe (the API ignores duplicates). If the API is down, events are spooled to disk and retried every 15 seconds.
+
+## 2. Values to fill in
+
+Complete this section before starting. Use the same values everywhere they appear.
+
+### 2.1 Network
+
+| Item                       | Used in                                                   | Your value |
+| -------------------------- | --------------------------------------------------------- | ---------- |
+| Core Tailscale IP          | `HG_BIND_HOST` on the Core, `HG_API_URL` on the honeypots |            |
+| OpenCanary VM Tailscale IP | UFW rule on the Core                                      |            |
+| Cowrie VM Tailscale IP     | UFW rule on the Core                                      |            |
+| API port                   | service file, `HG_API_URL`                                | 8000       |
+
+Find a VM's own Tailscale IP with `tailscale ip -4`.
+
+### 2.2 Secrets
+
+| Secret                   | Purpose                                    | Where it is stored                                           | Your value (redacted) |
+| ------------------------ | ------------------------------------------ | ------------------------------------------------------------ | --------------------- |
+| `hg_api` DB password     | API logs in to PostgreSQL (read and write) | `HG_DB_DSN` in `api.env` (Core only)                         |                       |
+| `hg_grafana` DB password | Grafana reads the database (read only)     | Grafana data source (later)                                  |                       |
+| `HG_API_KEY`             | Shippers prove they may send events        | `api.env` on the Core and `shipper.env` on every honeypot VM |                       |
+| AbuseIPDB key (week 6)   | IP reputation lookups                      | environment variable on the Core                             |                       |
+
+Rules:
+
+- Use three different random values. Generate each with `openssl rand -hex 32`.
+- Keep them in a password manager. Never put them in Git, screenshots or chat.
+- If a secret was exposed, rotate it (section 8).
+- The `postgres` superuser is only used through `sudo -u postgres` and is never written in any file.
+
+## 3. Machines and file locations
+
+| VM         | Role                      | Key files and folders                                                                                                                                                                                                                                                             |
+| ---------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Core       | PostgreSQL and FastAPI    | `/opt/honeyguard-api/` (main.py, venv), `/etc/honeyguard/api.env`, `/etc/systemd/system/honeyguard-api.service`                                                                                                                                                                   |
+| OpenCanary | HTTP honeypot and shipper | `/etc/opencanaryd/opencanary.conf`, `/etc/systemd/system/opencanary.service`, `/var/log/opencanary/opencanary.log`, `/opt/honeyguard-shipper/`, `/etc/honeyguard/shipper.env`, `/etc/systemd/system/honeyguard-shipper.service`, `/var/lib/honeyguard/` (read position and spool) |
+| Cowrie     | SSH honeypot              | same shipper with `HG_SERVICE=ssh`                                                                                                                                                                                                                                                |
+| Kali       | test traffic              | `gen_http.sh`, `gen_ssh.sh` (lab only)                                                                                                                                                                                                                                            |
+
+All code comes from the deployment kit (honeyguard-deploy-kit.zip): `shipper/`, `opencanary-vm/`, `core-vm/`, `kali-vm/`.
+
+## 4. Core VM
+
+### 4.1 PostgreSQL
+
+```bash
+sudo apt install -y postgresql python3-venv
+sudo -u postgres psql -v api_pw="'<HG_API_DB_PASSWORD>'" -v grafana_pw="'<GRAFANA_DB_PASSWORD>'" -f core-vm/schema.sql
+```
+
+This creates the database `honeyguard`, the tables `events`, `alerts` and `ip_intelligence`, six indexes, and two roles: `hg_api` (read and write) and `hg_grafana` (read only). `schema.sql` is never edited: the passwords are passed on the command line and the file holds no secrets.
+
+Verify:
+
+```bash
+sudo -u postgres psql -c "\du"
+sudo -u postgres psql honeyguard -c "\dt"
+psql "postgresql://hg_api@127.0.0.1/honeyguard" -c "SELECT count(*) FROM events;"
+```
+
+Expected: both roles listed, three tables, and a count of 0 on a fresh database.
+
+Reset (only if the script failed partway):
+
+```bash
+sudo systemctl stop honeyguard-api
+sudo -u postgres psql -c "DROP DATABASE IF EXISTS honeyguard WITH (FORCE);"
+sudo -u postgres psql -c "DROP ROLE IF EXISTS hg_api;"
+sudo -u postgres psql -c "DROP ROLE IF EXISTS hg_grafana;"
+```
+
+The database must be dropped before the roles. Then rerun the setup command above.
+
+### 4.2 API (FastAPI)
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin honeyguard
+sudo mkdir -p /opt/honeyguard-api /etc/honeyguard
+sudo cp core-vm/api/main.py core-vm/api/requirements.txt /opt/honeyguard-api/
+sudo python3 -m venv /opt/honeyguard-api/venv
+sudo /opt/honeyguard-api/venv/bin/pip install -r /opt/honeyguard-api/requirements.txt
+sudo cp core-vm/api.env.example /etc/honeyguard/api.env
+sudo nano /etc/honeyguard/api.env
+sudo chmod 600 /etc/honeyguard/api.env
+sudo cp core-vm/honeyguard-api.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now honeyguard-api
+```
+
+Contents of `/etc/honeyguard/api.env`:
+
+```
+HG_DB_DSN=postgresql://hg_api:<HG_API_DB_PASSWORD>@127.0.0.1:5432/honeyguard
+HG_API_KEY=<HG_API_KEY>
+HG_BIND_HOST=<CORE_TAILSCALE_IP>
+```
+
+Endpoints:
+
+| Endpoint           | Key required | Purpose                                                                            |
+| ------------------ | ------------ | ---------------------------------------------------------------------------------- |
+| `GET /health`      | no           | checks the API and the database connection                                         |
+| `POST /api/events` | yes          | receive a normalized event (answers `created` or `duplicate`)                      |
+| `GET /api/events`  | yes          | list events (filters: source_ip, service, risk_score, since, until, limit, offset) |
+| `GET /api/alerts`  | yes          | list alerts                                                                        |
+
+The key is sent in the `X-API-Key` header. Swagger is at `/docs` (use the Authorize button).
+
+### 4.3 Firewall
+
+```bash
+sudo ufw allow in on tailscale0 from <OPENCANARY_TAILSCALE_IP> to any port 8000 proto tcp
+sudo ufw allow in on tailscale0 from <COWRIE_TAILSCALE_IP> to any port 8000 proto tcp
+```
+
+No rule exists for Kali, so Kali cannot reach the API. PostgreSQL listens on localhost only.
+
+## 5. OpenCanary VM
+
+### 5.1 Honeypot configuration
+
+File `/etc/opencanaryd/opencanary.conf`. Back up the existing file first (`sudo cp opencanary.conf opencanary.conf.bak`), because copying a new file over it destroys the old settings.
+
+```json
+{
+  "device.node_id": "opencanary-1",
+  "ip.ignorelist": [],
+  "logtype.ignorelist": [],
+  "http.enabled": true,
+  "http.port": 80,
+  "http.banner": "Apache/2.4.41 (Ubuntu)",
+  "http.skin": "basicLogin",
+  "logger": {
+    "class": "PyLogger",
+    "kwargs": {
+      "formatters": { "plain": { "format": "%(message)s" } },
+      "handlers": {
+        "file": {
+          "class": "logging.FileHandler",
+          "filename": "/var/log/opencanary/opencanary.log"
+        }
+      }
+    }
+  }
+}
+```
+
+This minimal file worked on our install. If OpenCanary ever complains about a missing key, move the file aside, run `opencanaryd --copyconfig` to generate the full default, and copy only the `http.*` and `logger` values into it. Also check that no other `opencanary.conf` exists in the working directory or the home folder, because it could take priority over the `/etc` file.
+
+### 5.2 Service unit
+
+The `opencanaryd` wrapper script calls `sudo` and writes its PID file in `/var/run/`. Both fail when the service runs as a non-root user restricted to one capability. The unit therefore calls `twistd` directly. Edit with `sudo systemctl edit --full opencanary`:
+
+```ini
+[Unit]
+Description=OpenCanary HTTP honeypot
+After=network.target
+
+[Service]
+User=opencanary
+Group=opencanary
+RuntimeDirectory=opencanary
+ExecStart=/home/opencanary/opencanary/env/bin/twistd -n -y /home/opencanary/opencanary/env/bin/opencanary.tac --pidfile /run/opencanary/opencanary.pid
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The honeypot runs as the unprivileged user `opencanary` and still binds port 80 through `CAP_NET_BIND_SERVICE`. Apply it:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl reset-failed opencanary
+sudo systemctl restart opencanary
+systemctl status opencanary --no-pager
+```
+
+### 5.3 Log folder permissions
+
+```bash
+sudo mkdir -p /var/log/opencanary
+sudo chown -R opencanary: /var/log/opencanary
+```
+
+The `-R` matters: an `opencanary.log` created earlier by a root-run OpenCanary stays owned by root and makes the service fail with `Unable to configure handler 'file'`.
+
+### 5.4 Log shipper
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin honeyguard
+sudo mkdir -p /opt/honeyguard-shipper /etc/honeyguard
+sudo cp shipper/shipper.py shipper/parsers.py shipper/requirements.txt /opt/honeyguard-shipper/
+sudo python3 -m venv /opt/honeyguard-shipper/venv
+sudo /opt/honeyguard-shipper/venv/bin/pip install -r /opt/honeyguard-shipper/requirements.txt
+sudo cp shipper/opencanary.env.example /etc/honeyguard/shipper.env
+sudo nano /etc/honeyguard/shipper.env
+sudo chmod 600 /etc/honeyguard/shipper.env
+sudo cp shipper/honeyguard-shipper.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now honeyguard-shipper
+```
+
+Contents of `/etc/honeyguard/shipper.env`:
+
+```
+HG_SERVICE=http
+HG_LOG_PATH=/var/log/opencanary/opencanary.log
+HG_API_URL=http://<CORE_TAILSCALE_IP>:8000/api/events
+HG_API_KEY=<HG_API_KEY>
+```
+
+Behaviour: it tails the log, keeps its read position in `/var/lib/honeyguard/` (so restarts neither replay nor skip lines), reopens the file after rotation, skips invalid lines, and spools events to disk when the API cannot be reached. A `401` means the key is wrong; `400` or `422` events are logged and dropped.
+
+### 5.5 Log format (validated on real lines)
+
+| logtype | Meaning                              | Normalized event_type | Fields used                                   |
+| ------- | ------------------------------------ | --------------------- | --------------------------------------------- |
+| 3000    | HTTP GET on a served page            | `http_request`        | PATH, USERAGENT, HOSTNAME, src_host, utc_time |
+| 3001    | login attempt on the fake login form | `http_login_attempt`  | the above plus USERNAME and PASSWORD          |
+| 1001    | internal start-up messages           | ignored               | none                                          |
+
+The HTTP method is not a field: it is inferred from the logtype.
+
+## 6. Configuration reference
+
+| Variable       | File                     | Meaning                                                                                                                                                                            |
+| -------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HG_DB_DSN`    | `api.env`                | database address: `postgresql://USER:PASSWORD@HOST:PORT/DATABASE`. Here the user is `hg_api`, the host is `127.0.0.1` (same VM), the port is 5432 and the database is `honeyguard` |
+| `HG_API_KEY`   | `api.env`, `shipper.env` | shared secret; must be identical on the Core and on every honeypot VM                                                                                                              |
+| `HG_BIND_HOST` | `api.env`                | the address the API listens on (the Core's Tailscale IP); the port 8000 is in the service file                                                                                     |
+| `HG_SERVICE`   | `shipper.env`            | `http` for OpenCanary, `ssh` for Cowrie; selects the parser                                                                                                                        |
+| `HG_LOG_PATH`  | `shipper.env`            | full path of the honeypot log to read                                                                                                                                              |
+| `HG_API_URL`   | `shipper.env`            | where events are posted: `http://<CORE_TAILSCALE_IP>:8000/api/events`                                                                                                              |
+| `HG_STATE_DIR` | `shipper.env` (optional) | folder for read position and spool; defaults to `/var/lib/honeyguard`                                                                                                              |
+
+Lines starting with `#` are comments. Do not put spaces around `=` or quotes around values. Use plain `http`, because the API has no certificate and Tailscale already encrypts the traffic.
+
+## 7. Verification checklist
+
+Run these in order and tick each one off.
+
+1. Database exists (Core): `sudo -u postgres psql honeyguard -c "\dt"` lists three tables.
+2. API is up (any VM): `curl -m 8 http://<CORE_TAILSCALE_IP>:8000/health` returns `{"status":"ok"}`.
+3. Key is accepted (OpenCanary VM). The command prints only the HTTP status: 200 means the key matches, 401 means it does not, a timeout means the API is not answering.
+
+```bash
+sudo bash -c 'set -a; . /etc/honeyguard/shipper.env; set +a; curl -m 8 -s -o /dev/null -w "%{http_code}" -H "X-API-Key: $HG_API_KEY" "http://<CORE_TAILSCALE_IP>:8000/api/events?limit=1"; echo'
+```
+
+4. Keys match by fingerprint. Run on both VMs, using `api.env` on the Core and `shipper.env` on the honeypot. The two 12-character values must be identical.
+
+```bash
+sudo bash -c 'set -a; . /etc/honeyguard/shipper.env; set +a; printf %s "$HG_API_KEY" | sha256sum | cut -c1-12'
+```
+
+5. Honeypot logs (OpenCanary VM): `curl -s -o /dev/null -d "username=admin&password=livetest" http://localhost/index.html`, then `tail -n 2 /var/log/opencanary/opencanary.log` shows a logtype 3001 line with today's date.
+6. Shipper delivered it: `sudo ls -l /var/lib/honeyguard/` shows no spool file, or an empty one.
+7. Event stored (Core):
+
+```bash
+sudo -u postgres psql honeyguard -c "SELECT timestamp, event_type, source_ip, details->>'path' AS path FROM events ORDER BY timestamp DESC LIMIT 5;"
+```
+
+A fresh `http_login_attempt` row means the whole chain works.
+
+## 8. Operations
+
+### Change the API key
+
+1. Generate a new key: `openssl rand -hex 32`.
+2. Core: edit `/etc/honeyguard/api.env`, then `sudo systemctl restart honeyguard-api`.
+3. Every honeypot VM: edit `/etc/honeyguard/shipper.env` with the same key, then `sudo systemctl restart honeyguard-shipper`.
+4. Check `journalctl -u honeyguard-shipper -n 10 --no-pager` shows no 401. Events sent in between are spooled and resent automatically.
+
+### Change a database password
+
+```bash
+sudo -u postgres psql -c "ALTER ROLE hg_api PASSWORD '<NEW_PASSWORD>';"
+```
+
+Update `HG_DB_DSN` in `api.env`, then restart the API. The API reads its settings only at start-up, so a restart is always required after editing `api.env`.
+
+### Everyday commands
+
+```bash
+systemctl is-active opencanary honeyguard-shipper
+sudo journalctl -u honeyguard-shipper -n 20 --no-pager
+sudo journalctl -u opencanary -n 20 --no-pager
+sudo journalctl -u honeyguard-api -n 20 --no-pager
+```
+
+Pressing Ctrl+C in `journalctl -f` only stops the viewing. The services keep running under systemd.
+
+## 9. Problems encountered and fixes
+
+| Symptom                                                                      | Cause                                                                                                        | Fix                                                                             |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| `Directory /etc/honeyguard does not exist` when saving an env file           | the `mkdir` step was skipped                                                                                 | `sudo mkdir -p /etc/honeyguard`, then copy and edit again                       |
+| OpenCanary exits at once; journal shows `sudo: unable to change to root gid` | the `opencanaryd` wrapper runs through `sudo`, which the service's capability restriction blocks             | call `twistd` directly in the unit (section 5.2)                                |
+| `Unable to configure handler 'file'`                                         | the existing log file was owned by root from earlier root runs                                               | `sudo chown -R opencanary: /var/log/opencanary`                                 |
+| Shipper warns `API unreachable ... Read timed out` while `/docs` loads       | the connection works, but the API could not use the database; most likely it had started with stale settings | confirm the DSN works, then restart the API; the shipper then resends its spool |
+| Confusion about which IP to use                                              | no host-only network exists                                                                                  | use Tailscale IPs everywhere (section 2.1)                                      |
+| Old OpenCanary settings lost                                                 | the new config was copied over the old one without a backup                                                  | always make a `.bak` copy first                                                 |
